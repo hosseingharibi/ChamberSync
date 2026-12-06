@@ -8,6 +8,7 @@ import {
   ShieldCheck, Trash2, Upload, X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { collectionReportDetails } from "@/lib/collection-report";
 
 type SectionName = "configuration" | "mcp" | "providers" | "skills" | "agents" | "commands" | "settings" | "themes" | "sessions" | "plugins";
 type Capability = { status: "supported" | "unsupported"; description: string };
@@ -20,6 +21,8 @@ type Profile = {
     profileVersion: number; sourceDevice: Device; compatibleOpenChamber: string;
   };
   resources: Resource[];
+  collectionOutcomes?: Array<{ path: string; status: string; reason?: string }>;
+  collectionTruncated?: boolean;
 };
 type ProfileSummary = { metadata: Profile["metadata"]; resourceCount: number; sectionCounts: Record<string, number> };
 type ActivityRecord = { id: string; type: string; profileId: string; profileName: string; createdAt: string; detail: string; changeCount: number };
@@ -49,15 +52,20 @@ const sectionLabels: Record<SectionName, string> = {
   themes: "Themes", sessions: "Sessions", plugins: "Plugins",
 };
 
+class ApiError extends Error {
+  constructor(message: string, readonly responseBody: unknown) { super(message); }
+}
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init);
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
+    let responseBody: unknown;
     try {
-      const body: unknown = await response.json();
-      if (typeof body === "object" && body !== null && "error" in body && typeof body.error === "string") message = body.error;
+      responseBody = await response.json();
+      if (typeof responseBody === "object" && responseBody !== null && "error" in responseBody && typeof responseBody.error === "string") message = responseBody.error;
     } catch { /* Use the HTTP status when the response is not JSON. */ }
-    throw new Error(message);
+    throw new ApiError(message, responseBody);
   }
   return response.json() as Promise<T>;
 }
@@ -261,7 +269,11 @@ export function ChamberSyncDashboard() {
     try {
       const result = await api<{ changes: unknown[]; unchanged: boolean }>(`/api/profiles/${encodeURIComponent(profile.metadata.id)}/sync`, { method: "POST" });
       await completeMutation(result.unchanged ? `“${profile.metadata.name}” is already up to date on this device.` : `Captured ${result.changes.length} local change${result.changes.length === 1 ? "" : "s"} in “${profile.metadata.name}”.`);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not sync this profile."); }
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "Could not sync this profile.";
+      const details = cause instanceof ApiError ? collectionReportDetails(cause.responseBody) : null;
+      setError(`${message}${details ? ` ${details}` : ""}`);
+    }
     finally { setWorking(false); }
   }
 
@@ -297,11 +309,11 @@ export function ChamberSyncDashboard() {
     if (requiresExecutableConsent && !allowExecutableConfiguration) { setError("Explicit consent is required before restoring configuration containing local MCP commands or plugins."); return; }
     setWorking(true); setError("");
     try {
-      const result = await api<{ applied: number; skipped: number; backupId?: string }>(`/api/profiles/${encodeURIComponent(profile.metadata.id)}/apply`, {
+      const result = await api<{ applied: number; skipped: number; backupId?: string; transactionBackupId?: string }>(`/api/profiles/${encodeURIComponent(profile.metadata.id)}/apply`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ confirm: true, sections: selectedSections, decisions, ...(requiresExecutableConsent ? { allowExecutableConfiguration: true } : {}) }),
       });
-      setSelected(null); await completeMutation(`Restored ${result.applied} item${result.applied === 1 ? "" : "s"}; kept or skipped ${result.skipped}.${result.backupId ? " A pre-restore backup is available." : ""}`);
+      setSelected(null); await completeMutation(`Restored ${result.applied} item${result.applied === 1 ? "" : "s"}; kept or skipped ${result.skipped}.${result.backupId ? " A pre-restore snapshot is available." : ""}${result.transactionBackupId ? ` Exact recovery record: ${result.transactionBackupId}.` : ""}`);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not restore this profile."); }
     finally { setWorking(false); }
   }
@@ -385,7 +397,24 @@ export function ChamberSyncDashboard() {
 
     {modal === "create" && <ProfileForm mode="create" operationError={error} onClose={() => setModal(null)} onSubmit={async (values) => {
       setWorking(true); setError("");
-      try { const profile = await api<Profile>("/api/profiles", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(values) }); await completeMutation(`Profile “${profile.metadata.name}” created with ${profile.resources.length} resources.`); setSelected(profile); }
+      try {
+        const create = (allowPartial: boolean) => api<Profile>("/api/profiles", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...values, ...(allowPartial ? { allowPartial: true } : {}) }),
+        });
+        let profile: Profile;
+        try { profile = await create(false); } catch (cause) {
+          if (!(cause instanceof ApiError) || typeof cause.responseBody !== "object" || cause.responseBody === null || !("collection" in cause.responseBody) || !Array.isArray(cause.responseBody.collection)) throw cause;
+          const outcomes = cause.responseBody.collection as Array<{ path: string; status: string; reason?: string }>;
+          const report = outcomes.slice(0, 20).map((item) => `${item.status}: ${item.path}${item.reason ? ` — ${item.reason}` : ""}`).join("\n");
+          const more = outcomes.length > 20 ? `\n…and ${outcomes.length - 20} more.` : "";
+          if (!window.confirm(`${cause.message}\n\n${report}${more}\n\nCreate a partial profile containing only successfully collected resources?`)) return;
+          profile = await create(true);
+        }
+        const incomplete = profile.collectionOutcomes?.filter((item) => !["collected", "skipped"].includes(item.status)).length ?? 0;
+        const truncation = profile.collectionTruncated ? " The 10,000-item collection report limit was reached." : "";
+        await completeMutation(`Profile “${profile.metadata.name}” created with ${profile.resources.length} resources.${incomplete ? ` ${incomplete} resources were excluded or failed collection after your confirmation.` : ""}${truncation}`);
+        setSelected(profile);
+      }
       catch (cause) { setError(cause instanceof Error ? cause.message : "Could not create profile."); }
       finally { setWorking(false); }
     }} working={working} />}

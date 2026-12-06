@@ -20,7 +20,20 @@ export interface OpenChamberPaths {
   openChamber: string;
 }
 
+export type CollectionStatus = "collected" | "skipped" | "unsupported" | "unreadable" | "excluded" | "failed";
+export interface CollectionOutcome {
+  path: string;
+  status: CollectionStatus;
+  reason?: string;
+}
+export interface CollectionReport {
+  resources: ProfileResource[];
+  outcomes: CollectionOutcome[];
+  truncated: boolean;
+}
+
 const MAX_TOTAL_BYTES = 48 * 1024 * 1024;
+const MAX_COLLECTION_FILES = 10_000;
 const binaryExtensions = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".woff", ".woff2", ".ttf", ".otf"]);
 const textExtensions = new Set([".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".xml"]);
 
@@ -90,34 +103,65 @@ function sourceDirectories(paths: OpenChamberPaths): Array<{ root: string; archi
   ];
 }
 
-export async function collectOpenChamberResources(paths = getOpenChamberPaths()): Promise<ProfileResource[]> {
+export async function collectOpenChamberResourcesWithReport(paths = getOpenChamberPaths()): Promise<CollectionReport> {
   const resources: ProfileResource[] = [];
+  const outcomes: CollectionOutcome[] = [];
   let totalSize = 0;
+  let collectionLimitReached = false;
+  const report = (path: string, status: CollectionStatus, reason?: string): void => {
+    if (outcomes.length >= MAX_COLLECTION_FILES) {
+      collectionLimitReached = true;
+      return;
+    }
+    outcomes.push({ path, status, ...(reason ? { reason } : {}) });
+  };
 
-async function collectFile(root: string, prefix: string, relativePath: string): Promise<void> {
-    if (!eligible(relativePath)) return;
+  async function collectFile(root: string, prefix: string, relativePath: string): Promise<void> {
+    if (collectionLimitReached) return;
+    const archivePath = `${prefix}/${relativePath.split(sep).join("/")}`;
+    if (!isSafeRelativePath(relativePath)) { report(archivePath, "excluded", "Unsafe path component."); return; }
+    if (!eligible(relativePath)) {
+      report(archivePath, isAllowedPortableResourcePath(relativePath) ? "unsupported" : "excluded", "File type or path is not included in portable profiles.");
+      return;
+    }
     const source = resolve(root, relativePath);
     const targetRoot = resolve(root);
-    if (source !== targetRoot && !source.startsWith(`${targetRoot}${sep}`)) return;
-    if (!await hasSafePathComponents(root, relativePath, "file")) return;
+    if (source !== targetRoot && !source.startsWith(`${targetRoot}${sep}`)) { report(archivePath, "excluded", "Resolved path escaped the configured root."); return; }
     let info;
-    try { info = await lstat(source); } catch { return; }
-    if (info.size > MAX_PROFILE_RESOURCE_BYTES || totalSize + info.size > MAX_TOTAL_BYTES) return;
+    try { info = await lstat(source); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") { report(archivePath, "skipped", "Optional resource is not present."); return; }
+      report(archivePath, "unreadable", "Could not inspect resource metadata.");
+      return;
+    }
+    if (info.isSymbolicLink() || !info.isFile()) { report(archivePath, "excluded", "Only regular files are collected; links and special files are excluded."); return; }
+    if (!await hasSafePathComponents(root, relativePath, "file")) { report(archivePath, "excluded", "Path contains a symlink or unsafe directory component."); return; }
+    if (resources.length >= MAX_COLLECTION_FILES) {
+      report(archivePath, "failed", "Collection reached the 10,000-file limit.");
+      collectionLimitReached = true;
+      return;
+    }
+    if (info.size > MAX_PROFILE_RESOURCE_BYTES || totalSize + info.size > MAX_TOTAL_BYTES) {
+      report(archivePath, "failed", "Resource exceeds the 32 MiB per-file or 48 MiB collection limit.");
+      return;
+    }
 
-    const bytes = await readFile(source);
+    let bytes: Buffer;
+    try { bytes = await readFile(source); } catch {
+      report(archivePath, "unreadable", "Could not read resource bytes.");
+      return;
+    }
     const ext = extname(relativePath).toLowerCase();
     const isBinary = binaryExtensions.has(ext);
     let content: string;
     let encoding: ProfileResource["encoding"];
     if (isBinary) {
-      if (containsLikelyCredential(bytes.toString("latin1"))) return;
+      if (containsLikelyCredential(bytes.toString("latin1"))) { report(archivePath, "excluded", "Credential-like content was excluded."); return; }
       content = bytes.toString("base64");
       encoding = "base64";
     } else {
       let text: string;
-      try {
-        text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      } catch {
+      try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch {
+        report(archivePath, "failed", "Text resource is not valid UTF-8.");
         return;
       }
       if (ext === ".json") {
@@ -125,6 +169,7 @@ async function collectFile(root: string, prefix: string, relativePath: string): 
           const parsed: unknown = JSON.parse(text);
           text = `${JSON.stringify(sanitizeConfiguration(parsed), null, 2)}\n`;
         } catch {
+          report(archivePath, "failed", "JSON resource is malformed.");
           return;
         }
       } else {
@@ -134,40 +179,58 @@ async function collectFile(root: string, prefix: string, relativePath: string): 
       encoding = "utf8";
     }
     const outputBytes = encoding === "base64" ? Buffer.from(content, "base64") : Buffer.from(content, "utf8");
+    if (outputBytes.byteLength > MAX_PROFILE_RESOURCE_BYTES || totalSize + outputBytes.byteLength > MAX_TOTAL_BYTES) {
+      report(archivePath, "failed", "Sanitized resource exceeds the 32 MiB per-file or 48 MiB collection limit.");
+      return;
+    }
     totalSize += outputBytes.byteLength;
-    const archivePath = `${prefix}/${relativePath.split(sep).join("/")}`;
     resources.push({
-      section: sectionFor(archivePath),
-      path: archivePath,
-      encoding,
-      content,
-      size: outputBytes.byteLength,
-      sha256: hashContent(outputBytes),
+      section: sectionFor(archivePath), path: archivePath, encoding, content,
+      size: outputBytes.byteLength, sha256: hashContent(outputBytes),
     });
+    report(archivePath, "collected");
   }
 
   async function walk(root: string, prefix: string, directory: string): Promise<void> {
-    if (!await hasSafePathComponents(root, directory, "directory")) return;
+    if (!await hasSafePathComponents(root, directory, "directory")) {
+      try {
+        const info = await lstat(join(root, directory));
+        if (info.isSymbolicLink() || !info.isDirectory()) report(`${prefix}/${directory}`, "excluded", "Directory is linked or not a regular directory.");
+        else report(`${prefix}/${directory}`, "unreadable", "Could not safely inspect the resource directory path.");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") report(`${prefix}/${directory}`, "unreadable", "Could not inspect the resource directory.");
+      }
+      return;
+    }
     let entries;
-    try {
-      entries = await readdir(join(root, directory), { withFileTypes: true });
-    } catch {
+    try { entries = await readdir(join(root, directory), { withFileTypes: true }); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") report(`${prefix}/${directory}`, "unreadable", "Could not list resource directory.");
       return;
     }
     for (const entry of entries) {
-      if (entry.name.startsWith(".")) continue;
+      if (collectionLimitReached) return;
       const relativePath = join(directory, entry.name);
-      if (entry.isSymbolicLink()) continue;
+      const archivePath = `${prefix}/${relativePath.split(sep).join("/")}`;
+      if (entry.name.startsWith(".")) { report(archivePath, "excluded", "Hidden paths are excluded."); continue; }
+      if (entry.isSymbolicLink()) { report(archivePath, "excluded", "Symbolic links are excluded."); continue; }
       if (entry.isDirectory()) await walk(root, prefix, relativePath);
-      else await collectFile(root, prefix, relativePath);
+      else if (entry.isFile()) await collectFile(root, prefix, relativePath);
+      else report(archivePath, "excluded", "Special filesystem entries are excluded.");
     }
   }
 
   for (const source of sourceDirectories(paths)) {
+    if (collectionLimitReached) break;
     for (const file of source.files) await collectFile(source.root, source.archivePrefix, file);
     for (const directory of source.directories) await walk(source.root, source.archivePrefix, directory);
   }
-  return resources.sort((left, right) => left.path.localeCompare(right.path));
+  resources.sort((left, right) => left.path.localeCompare(right.path));
+  outcomes.sort((left, right) => left.path.localeCompare(right.path));
+  return { resources, outcomes, truncated: collectionLimitReached };
+}
+
+export async function collectOpenChamberResources(paths = getOpenChamberPaths()): Promise<ProfileResource[]> {
+  return (await collectOpenChamberResourcesWithReport(paths)).resources;
 }
 
 export function createProfileFromResources(

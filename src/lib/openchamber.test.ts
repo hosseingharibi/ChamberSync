@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { collectOpenChamberResources, createProfileFromResources, getOpenChamberPaths } from "@/lib/openchamber";
+import { collectOpenChamberResources, collectOpenChamberResourcesWithReport, createProfileFromResources, getOpenChamberPaths } from "@/lib/openchamber";
 
 const temporaryDirectories: string[] = [];
 
@@ -35,6 +35,7 @@ describe("OpenChamber file integration", () => {
     await writeFile(join(openCode, "auth.json"), JSON.stringify({ token: "private" }));
     await writeFile(join(openChamber, "settings.json"), JSON.stringify({ themeVariant: "dark", lastDirectory: "/home/unsafe" }));
     await writeFile(join(openChamber, "themes", "custom.css"), "body { color: red; }");
+    await writeFile(join(openChamber, "themes", "logo.png"), Buffer.from([1, 2, 3]));
     await symlink(join(openCode, "auth.json"), join(openCode, "skills", "review", "linked-auth.json"));
 
     const resources = await collectOpenChamberResources({ openCode, openChamber });
@@ -47,6 +48,7 @@ describe("OpenChamber file integration", () => {
     expect(resources.map((item) => item.path)).not.toContain("opencode/auth.json");
     expect(resources.map((item) => item.path)).not.toContain("opencode/skills/review/linked-auth.json");
     expect(resources.map((item) => item.path)).not.toContain("openchamber/themes/custom.css");
+    expect(resources.map((item) => item.path)).toContain("openchamber/themes/logo.png");
   });
 
   it("uses portable environment overrides for platform-specific data locations", () => {
@@ -76,5 +78,22 @@ describe("OpenChamber file integration", () => {
     const linkedOpenCode = join(base, "linked-opencode");
     await symlink(realOpenCode, linkedOpenCode);
     expect(await collectOpenChamberResources({ openCode: linkedOpenCode, openChamber })).toEqual([]);
+  });
+
+  it("reports collection outcomes and does not silently omit malformed supported files", async () => {
+    const base = await temporaryDirectory();
+    const openCode = join(base, "opencode");
+    const openChamber = join(base, "openchamber");
+    await mkdir(join(openCode, "skills", "sample"), { recursive: true });
+    await mkdir(openChamber, { recursive: true });
+    await writeFile(join(openCode, "skills", "sample", "SKILL.md"), "# ok\n");
+    await writeFile(join(openCode, "skills", "sample", "broken.json"), "{ invalid json");
+    await writeFile(join(openCode, "skills", "sample", "image.bmp"), "unsupported");
+
+    const report = await collectOpenChamberResourcesWithReport({ openCode, openChamber });
+    expect(report.outcomes).toContainEqual(expect.objectContaining({ path: "opencode/skills/sample/SKILL.md", status: "collected" }));
+    expect(report.outcomes).toContainEqual(expect.objectContaining({ path: "opencode/skills/sample/broken.json", status: "failed" }));
+    expect(report.outcomes).toContainEqual(expect.objectContaining({ path: "opencode/skills/sample/image.bmp", status: "unsupported" }));
+    expect(report.resources.map((resource) => resource.path)).not.toContain("opencode/skills/sample/broken.json");
   });
 });

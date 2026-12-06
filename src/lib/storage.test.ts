@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -61,5 +61,22 @@ describe("local profile store", () => {
     expect(restored.metadata.name).toBe("Personal");
     expect(restored.metadata.profileVersion).toBe(3);
     expect((await store.listBackups()).length).toBeGreaterThan(0);
+  });
+
+  it("stores exact transaction pre-images and rejects corrupted backup records", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chambersync-store-"));
+    roots.push(root);
+    const store = new ProfileStore(root);
+    const target = join(root, "opencode.json");
+    const original = Buffer.from("{\"target\":\"original\"}\n");
+    const backup = await store.createApplyTransactionBackup([{ path: target, bytes: original }]);
+    const record = await store.readApplyTransactionBackup(backup.id);
+    expect(Buffer.from(record.files[0]!.content!, "base64")).toEqual(original);
+
+    const recordPath = join(root, "backups", "transactions", `${backup.id}.json`);
+    const persisted = JSON.parse(await readFile(recordPath, "utf8")) as { files: Array<{ content: string }> };
+    persisted.files[0]!.content = Buffer.from("tampered").toString("base64");
+    await writeFile(recordPath, JSON.stringify(persisted));
+    await expect(store.readApplyTransactionBackup(backup.id)).rejects.toThrow(/integrity/i);
   });
 });

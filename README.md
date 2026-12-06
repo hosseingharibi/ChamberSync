@@ -1,83 +1,55 @@
 # ChamberSync
 
-ChamberSync is a local-first companion for keeping portable OpenChamber/OpenCode configuration in versioned profiles. It runs as a loopback-only Next.js app, reads the user's known configuration files, creates integrity-checked `.csync` archives, detects changes, and previews file-by-file restores. It does not require an account or cloud service.
+ChamberSync is a local-first companion for capturing, exporting, and reviewing portable OpenChamber/OpenCode configuration profiles. It runs as a loopback-only Next.js app, reads a narrow allowlist of configuration files, and stores profiles and backups in local JSON files. It is a standalone companion—not a native OpenChamber extension—and does not use an account or cloud service.
 
-> **Current scope:** profile CRUD, safe discovery, archive import/export, local change capture, restore preview/apply with explicit conflict choices, profile snapshots, and local backups are implemented. Chat/session migration, executable plugin installation, OS keychain credential entry, automatic application updates, and cloud/device-to-device background sync are deliberately not claimed as supported; see [Compatibility and limitations](docs/COMPATIBILITY.md).
+## Capabilities
 
-## Requirements
+- Create, edit, delete, and import multiple profiles; profile updates create local history snapshots.
+- Capture allowlisted local changes on demand, calculate added/modified/deleted resource diffs, and show a pending-change count.
+- Export/import versioned `.csync` ZIP archives with path/schema/size checks and raw-payload SHA-256 verification before sanitization. Archives are not signed or encrypted; see [Security](docs/SECURITY.md).
+- Preview selected resources on the destination device, resolve conflicts with **Replace existing** or **Keep on device**, and explicitly confirm writes.
+- Create profile backups and verified exact pre-apply transaction pre-images for planned writes; apply writes are atomic per file and report rollback failures.
+- Keep API access on `127.0.0.1` and filter recognized credential fields/patterns.
 
-- Node.js 22.12 or newer
-- pnpm 10.15.0 (the project pins its package manager)
-- OpenChamber/OpenCode configuration is optional; ChamberSync can still import/export archives without it
+## Quick start
 
-## Install and run
+Requirements: Node.js 22 or newer and pnpm 10.15.0 (pinned in `package.json`). From the repository root:
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open <http://127.0.0.1:3000>. The server binds only to loopback. Do not expose it through a public reverse proxy; the application is designed for one local user and has no login system.
+Open <http://127.0.0.1:3000>. For production, run `pnpm build` then `pnpm start`. Development and production scripts bind to loopback; do not expose the service through a LAN or public reverse proxy.
 
-Production build and local run:
+## Development commands
 
-```bash
-pnpm build
-pnpm start
-```
+| Command | Purpose |
+| --- | --- |
+| `pnpm dev` | Start Next.js development server on loopback. |
+| `pnpm build` | Create the production build. |
+| `pnpm start` | Run the production build on loopback. |
+| `pnpm test` | Run Vitest. |
+| `pnpm typecheck` | Run strict TypeScript checking. |
+| `pnpm lint` | Run ESLint. |
+| `pnpm audit` | Ask pnpm to check the dependency graph against known advisories (pnpm command, not a package script). |
 
-Quality checks:
+## Architecture at a glance
 
-```bash
-pnpm test
-pnpm typecheck
-pnpm lint
-```
-
-Dependency lifecycle scripts are disabled through `.npmrc`; no dependency install script is required for the current set of packages.
-
-## First profile
-
-1. Start ChamberSync on the machine where OpenChamber is configured.
-2. Create a profile. Discovery reads the explicit portable file allowlist only; it does not scan chat history, browser storage, caches, authentication databases, or arbitrary home-directory files.
-3. Export a `.csync` archive and transfer it using a trusted channel.
-4. On another device, import the archive, review its restore preview, select sections, and decide whether each conflicting file should be kept or replaced.
-5. Review OpenChamber after restore. ChamberSync writes configuration files only; it never runs imported commands, plugin code, or scripts.
-
-Profile creation and import do not modify OpenChamber configuration. Applying a profile requires explicit confirmation. Existing files are previewed first, and an unresolved conflict blocks the apply operation.
-
-## Local paths
-
-By default, ChamberSync checks:
-
-- `${XDG_CONFIG_HOME:-~/.config}/opencode`
-- `${XDG_CONFIG_HOME:-~/.config}/openchamber`
-
-The data store defaults to `${XDG_DATA_HOME:-~/.local/share}/chambersync`. Override paths for a test or non-standard installation with:
-
-- `CHAMBERSYNC_OPENCODE_DIR`
-- `CHAMBERSYNC_OPENCHAMBER_DIR`
-- `OPENCHAMBER_DATA_DIR` (fallback for the OpenChamber directory)
-- `CHAMBERSYNC_DATA_DIR` (ChamberSync profiles, snapshots, and backups)
-
-These are server-process environment variables; restart ChamberSync after changing them.
-
-## Profile archive
-
-`.csync` is a ZIP container with `manifest.json` and `payload/<section>/<relative path>` entries. The manifest includes the schema version, profile metadata, per-resource byte size, encoding, and SHA-256 checksum. Archives are bounded by size and entry-count limits; paths, checksums, encoding, schema version, and JSON resources are validated before storing. Imported configuration is sanitized again before it becomes a local profile.
-
-## Security notes
-
-- Provider auth files are not in the discovery allowlist. JSON properties named like credentials, tokens, secrets, passwords, auth, headers, environment maps, or machine/session state are removed. Common key patterns are redacted from text resources.
-- Provider secrets are not collected, exported, entered, or stored by ChamberSync. It never silently uses plaintext as a credential-store fallback. Secure provider credential entry is not yet implemented.
-- Archive files are never extracted by calling a system ZIP utility. The importer validates the central directory first and only reads supported entries into memory.
-- Restores skip unsupported resource locations, reject symlink traversal, preserve existing credential and machine-only keys in JSON, require conflict decisions, make a local pre-restore snapshot, write files atomically, and attempt rollback if a write fails.
-- Applying configuration containing local command-backed MCP servers or plugin references requires a separate, unchecked-by-default consent. Those resources are still configuration only: ChamberSync does not launch them.
-- Local APIs reject non-loopback request hosts and cross-origin/fetch-site requests. Bind address is fixed to `127.0.0.1`.
-- The app sets a same-origin Content Security Policy, prevents browser embedding and MIME sniffing, and restricts browser permissions. Inline scripts remain enabled for Next.js hydration; external script and connection origins are not permitted.
-- Profile data and backups are stored with restrictive file permissions on supported POSIX systems. The archive is not encrypted; use a trusted transfer channel and storage location.
+The React dashboard calls same-origin Next.js route handlers. Those handlers use a typed profile engine, an allowlisted OpenChamber/OpenCode filesystem adapter, a local JSON `ProfileStore`, an in-memory ZIP codec, and a restore planner. Import stores a profile only; it never applies configuration automatically. See [Architecture](docs/ARCHITECTURE.md).
 
 ## Documentation
 
-- [Architecture and investigation](docs/ARCHITECTURE.md)
-- [Compatibility and limitations](docs/COMPATIBILITY.md)
+- [User guide](docs/USER_GUIDE.md)
+- [Installation and development](docs/INSTALLATION.md)
+- [Multi-device transfer guide](docs/MULTI_DEVICE_GUIDE.md)
+- [OpenChamber/OpenCode data mapping](docs/DATA_MAPPING.md)
+- [Feature support matrix](docs/FEATURE_SUPPORT.md)
+- [Architecture and data flow](docs/ARCHITECTURE.md)
+- [Compatibility notes](docs/COMPATIBILITY.md)
+- [Security model and controls](docs/SECURITY.md)
+- [Technical audit report](docs/TECHNICAL_AUDIT_REPORT.md)
+
+## Important limits
+
+Transfer is manual: the browser downloads/uploads `.csync` files and the user moves them between devices. There is no cloud/device registry, background sync, profile merge, automatic update service, or built-in update channel. Chat/session migration, credential entry/keychain integration, and plugin installation are not implemented. Provider credentials and recognized secret fields are excluded; review every archive before sharing. See the support matrix for details.

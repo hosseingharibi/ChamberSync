@@ -17,6 +17,8 @@ const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_EXPANDED_BYTES = 128 * 1024 * 1024;
 const MAX_ARCHIVE_ITEMS = 10_000;
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
+const MAX_RESOURCE_BYTES = 32 * 1024 * 1024;
+const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
 interface ArchiveManifest {
   format: typeof ARCHIVE_FORMAT;
@@ -68,7 +70,7 @@ function preflightZip(bytes: Uint8Array): void {
     const safeName = isDirectory ? name.slice(0, -1) : name;
     const portableName = safeName.normalize("NFC").toLowerCase();
     if (!isSafeRelativePath(safeName) || names.has(portableName)) throw new Error("Archive contains an unsafe or duplicate path.");
-    if (!isDirectory && uncompressedSize > 32 * 1024 * 1024) throw new Error("An archive file exceeds the 32 MiB limit.");
+    if (!isDirectory && uncompressedSize > MAX_RESOURCE_BYTES) throw new Error("An archive file exceeds the 32 MiB limit.");
     names.add(portableName);
     cursor = end;
   }
@@ -174,21 +176,38 @@ export async function decodeProfileArchive(bytes: Uint8Array): Promise<ProfileDo
   } catch {
     throw new Error("Archive manifest is not valid UTF-8 JSON.");
   }
-  if (manifest.format !== ARCHIVE_FORMAT || manifest.archiveVersion !== ARCHIVE_VERSION || !Array.isArray(manifest.resources)) throw new Error("Unsupported profile archive format.");
+  if (
+    !manifest || typeof manifest !== "object" ||
+    manifest.format !== ARCHIVE_FORMAT || manifest.archiveVersion !== ARCHIVE_VERSION ||
+    !Array.isArray(manifest.resources) || manifest.resources.length > MAX_ARCHIVE_ITEMS ||
+    !manifest.metadata || typeof manifest.metadata !== "object"
+  ) throw new Error("Unsupported or malformed profile archive manifest.");
 
   const expectedPaths = new Set(["manifest.json"]);
   const resources: ProfileResource[] = manifest.resources.map((descriptor) => {
-    if (!descriptor || typeof descriptor !== "object" || typeof descriptor.archivePath !== "string" || !isSafeRelativePath(descriptor.archivePath)) throw new Error("Archive has an invalid resource descriptor.");
+    if (
+      !descriptor || typeof descriptor !== "object" ||
+      typeof descriptor.section !== "string" || typeof descriptor.path !== "string" ||
+      (descriptor.encoding !== "utf8" && descriptor.encoding !== "base64") ||
+      !Number.isSafeInteger(descriptor.size) || descriptor.size < 0 || descriptor.size > MAX_RESOURCE_BYTES ||
+      typeof descriptor.sha256 !== "string" || !SHA256_PATTERN.test(descriptor.sha256) ||
+      typeof descriptor.archivePath !== "string" || !isSafeRelativePath(descriptor.archivePath)
+    ) throw new Error("Archive has an invalid resource descriptor.");
     const expectedPath = `payload/${descriptor.section}/${descriptor.path}`;
     if (descriptor.archivePath !== expectedPath || expectedPaths.has(expectedPath)) throw new Error("Archive resource path does not match its profile section and path.");
     expectedPaths.add(expectedPath);
     const content = files[expectedPath];
     if (!content) throw new Error(`Archive is missing ${descriptor.archivePath}.`);
     if (content.byteLength !== descriptor.size) throw new Error(`Archive resource size mismatch: ${descriptor.path}.`);
+    if (hashContent(content) !== descriptor.sha256) throw new Error(`Archive resource SHA-256 integrity check failed: ${descriptor.path}.`);
     const base = { section: descriptor.section, path: descriptor.path, encoding: descriptor.encoding, size: descriptor.size, sha256: descriptor.sha256 };
-    let raw = descriptor.encoding === "base64"
-      ? Buffer.from(content).toString("base64")
-      : new TextDecoder("utf-8", { fatal: true }).decode(content);
+    let raw: string;
+    if (descriptor.encoding === "base64") {
+      raw = Buffer.from(content).toString("base64");
+    } else {
+      try { raw = new TextDecoder("utf-8", { fatal: true }).decode(content); }
+      catch { throw new Error(`Archive resource is not valid UTF-8: ${descriptor.path}.`); }
+    }
     let result = { ...base, content: raw } as ProfileResource;
     if (descriptor.encoding === "utf8" && descriptor.path.toLowerCase().endsWith(".json")) {
       let parsed: unknown;
@@ -207,8 +226,7 @@ export async function decodeProfileArchive(bytes: Uint8Array): Promise<ProfileDo
   });
 
   for (const name of Object.keys(files)) {
-    if (name.endsWith("/")) continue;
-    if (!expectedPaths.has(name)) throw new Error(`Archive contains an undeclared file: ${name}.`);
+    if (!expectedPaths.has(name)) throw new Error("Archive contains an undeclared entry.");
   }
   const profile: ProfileDocument = { schemaVersion: manifest.schemaVersion, metadata: manifest.metadata, resources };
   const validation = validateProfile(profile);

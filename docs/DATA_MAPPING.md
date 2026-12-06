@@ -1,0 +1,57 @@
+# OpenChamber/OpenCode data mapping
+
+This mapping follows `src/lib/openchamber.ts`, `src/lib/profile.ts`, and `src/lib/apply.ts`. ChamberSync is a filesystem companion: it does not call an OpenChamber configuration API. Paths below are relative to the resolved roots.
+
+## Root selection
+
+| Root | Default | Overrides |
+| --- | --- | --- |
+| OpenCode personal config | `${XDG_CONFIG_HOME:-$HOME/.config}/opencode` | `CHAMBERSYNC_OPENCODE_DIR` |
+| OpenChamber config/data root used by this adapter | `${XDG_CONFIG_HOME:-$HOME/.config}/openchamber` | `CHAMBERSYNC_OPENCHAMBER_DIR`, then `OPENCHAMBER_DATA_DIR` |
+
+`HOME`/`USERPROFILE` (then the OS home-directory helper) supplies the home fallback. The adapter checks only the roots above. It does not discover project-local `.opencode`/`.openchamber` directories, the Electron user-data folder, auth databases, or arbitrary files elsewhere in the home directory.
+
+The same XDG/home-style default calculation is used across Linux, macOS, and Windows; Windows/macOS application-specific roots are not auto-discovered or runtime-verified. Confirm the actual target installation path per device and set `CHAMBERSYNC_OPENCODE_DIR` / `CHAMBERSYNC_OPENCHAMBER_DIR` if needed. POSIX mode bits do not substitute for separately verified Windows ACLs.
+
+## General collection and validation rules
+
+- Explicit top-level files: OpenCode `opencode.json`, `config.json`, `AGENTS.md`; OpenChamber `settings.json`, `preferences.json`, `routing.json`.
+- Recursively traversed directories: OpenCode `skills/`, `agents/`, `commands/`; OpenChamber `themes/`.
+- Allowed text extensions: `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.xml`. Allowed binary extensions: `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.svg`, `.woff`, `.woff2`, `.ttf`, `.otf` (binary resources are allowed only in `skills` and `themes`). CSS, JavaScript, unknown formats, and `.jsonc` are not collected.
+- Dotfiles/dot-directories, symlinks (including configured roots and descendants), invalid UTF-8, invalid JSON, unsafe path components, and path parts that look like env/auth/credential/secret/identity/token/password/private-key/history/cache/session/database/backup/log material are reported as excluded or failed collection outcomes; they are not silently treated as successfully captured. Optional allowlisted files that are absent are reported as intentionally skipped.
+- Collection limits: 10,000 resources, 32 MiB per raw or transformed resource, and 48 MiB aggregate sanitized output. The collector checks limits both before and after transformation. Collection outcomes are `collected`, `skipped`, `unsupported`, `unreadable`, `excluded`, or `failed`; create requires an explicit review/confirmation before creating a partial profile, while manual profile sync aborts if any non-skipped resource is incomplete.
+- Text must decode as strict UTF-8. JSON must parse; the collector serializes it with indentation and a newline after recursively removing property names that look like API keys, keys, tokens, auth, credentials, passwords, secrets, private keys, cookies, headers, `env`, and selected machine/session settings. Non-JSON text is passed through common token/private-key and assignment-pattern redaction.
+- The rules are heuristics, not a proof that a resource contains no secret. Review a profile before transferring it. A JSON key named `env` is removed as a whole; ChamberSync does not inspect the process environment and does not export environment variable values.
+- These resource filters do not redact profile metadata. Profile name/description and source-device display name are included in profile JSON and archive manifests as entered; keep them non-sensitive.
+- Resources become `{section,path,encoding,content,size,sha256}` entries. Text uses UTF-8 strings; selected image/font bytes are base64 in local profile JSON. Export puts the bytes in ZIP payload entries and writes their descriptor/hash to the manifest. Import verifies SHA-256 against the exact raw bytes for both text and binary payloads before decoding or sanitizing, then validates the sanitized resource's own size/hash. The raw archive digest is not a signature; see [Security](SECURITY.md) and [Architecture](ARCHITECTURE.md#archive-format-and-importexport).
+
+## Resource-by-resource mapping
+
+| Resource | Actual source / format | Collection and profile section | Export / import / restore behavior | Status and limitations |
+| --- | --- | --- | --- | --- |
+| OpenCode configuration | `opencode.json`, `config.json` at the OpenCode root; JSON | Read as explicit files; section is `configuration`; parse, recursively sanitize, pretty-print | Included as whole JSON resources. Import stores them in the profile; restore maps to the same filenames. Existing local credential/machine-only JSON fields are merged back when absent from imported content. | **Partially supported.** Whole-file configuration, not independent field-level MCP/provider selection. JSONC is not supported. |
+| MCP servers | MCP definitions embedded in OpenCode configuration JSON (commonly within `mcp`) | Not discovered as standalone resources; they remain inside a captured `configuration` JSON resource. `env` and header-like keys are removed. | Definition metadata/commands/URLs can be in the JSON payload; restore of command-bearing config requires a separate unchecked consent. ChamberSync does not start or install MCP servers. | **Partially supported.** No separate MCP section or merge. Required env/header credentials must be configured again. Local commands can later execute when the target application loads config. |
+| Providers and models | Provider/model fields embedded in OpenCode JSON config | Captured only as part of the whole `configuration` resource. Provider auth files/sign-in state are not in the file allowlist; credential-shaped keys are filtered. | Non-secret provider/model configuration can move as JSON. Import does not sign in to providers or install provider credentials. | **Partially supported.** No account/OAuth/key migration and no independent provider/model selection. References to environment values do not transfer the values themselves. |
+| Skills | OpenCode `skills/**/*` personal tree; text plus selected image/font files | Recursive allowlisted walk; section `skills`; directory hierarchy retained; hidden paths/symlinks/unsupported formats skipped | Stored as per-file resources and archived under `payload/skills/opencode/skills/...`; restore writes back under `opencode/skills/...`. | **Fully supported within the allowlist.** No symlinks, hidden files, unsupported extensions, or files above limits. References to external tools/dependencies may need manual setup. |
+| Agents and agent instructions | OpenCode `agents/**/*` plus root `AGENTS.md`; text files | `agents/` files use section `agents`; root `AGENTS.md` is classified as `configuration`. Supported text extensions only. | Included as files; `agents/` restores under the corresponding personal folder. Root `AGENTS.md` is restored at the OpenCode config root. Files are not executed by ChamberSync. | **Fully supported within the allowlist.** Project-local agent instructions are intentionally not scanned. |
+| Commands | OpenCode `commands/**/*`; text files | Recursive walk; section `commands`; supported text extensions only | Included as files and restored under the personal commands directory. ChamberSync treats them as data and does not run them. OpenCode may use them later. | **Fully supported within the allowlist.** External tools/resources referenced by a command are not packaged unless they are separately eligible resources. |
+| OpenChamber settings/preferences | `settings.json`, `preferences.json`, `routing.json` at the OpenChamber root; JSON | Explicit allowlist; section `settings`; parse, recursively sanitize, pretty-print | Imported as profile resources; restore maps to the same filenames. Machine-specific paths/window/session/credential-like properties are filtered by name. | **Fully supported for these files and safe fields.** Not every app setting is necessarily portable; verify after applying. |
+| Custom themes | OpenChamber `themes/**/*`; JSON, text and selected image/font files | Recursive walk; section `themes`; JSON parsed/sanitized, other text redacted, assets represented as base64 | Individual files are archived/restored under the same `themes/` hierarchy. ChamberSync does not transform theme formats. | **Partially supported.** CSS and `.octheme` packages are not accepted; not all OpenChamber theme formats/assets are supported. SVG is copied as an asset, not executed by ChamberSync; review untrusted SVG/theme files. |
+| Plugins / extensions | Plugin references may be fields in OpenCode config JSON; plugin source folders are not in the discovery allowlist | No standalone plugin source discovery. References inside captured JSON may remain; the `plugins` profile section has no restore destination. | Plugin references inside `configuration` can travel as part of that config and trigger a restore warning/consent. Plugin code/dependencies are not copied or installed. | **Reference Only.** Install and validate plugins manually on each device. |
+| Environment configuration | Process environment and OpenCode/MCP `env` maps | ChamberSync reads selected environment variables only to locate data/config roots or display a version. It does not enumerate/export the process environment. JSON property names `env` are removed. | No environment values are archived or restored. A configuration may still contain non-secret textual placeholders, but that does not carry their referenced values. | **Not Implemented.** Set required variables/secrets on the destination outside ChamberSync. |
+| Chats and sessions | OpenChamber chat folders/database/session state; no stable portable schema is integrated | None. Path filtering excludes session/history/database-like paths and no chat folder is traversed. | No session payload is written to profiles or archives. | **Not Implemented.** No message/tool-result/attachment migration. |
+| App caches, Electron data, authentication stores | Runtime/browser data, provider auth files, local caches/databases | Not in the explicit file/directory allowlist | Not exported/imported. | **Not Implemented / intentionally excluded.** Re-authenticate in OpenChamber/OpenCode. |
+
+## Restore destination map
+
+| Profile path / section | Restore destination |
+| --- | --- |
+| `configuration` + `opencode/opencode.json`, `opencode/config.json`, or `opencode/AGENTS.md` | OpenCode root + the corresponding relative filename. |
+| `agents` + `opencode/agents/<path>` | OpenCode `agents/<path>`. |
+| `skills` + `opencode/skills/<path>` | OpenCode `skills/<path>`. |
+| `commands` + `opencode/commands/<path>` | OpenCode `commands/<path>`. |
+| `settings` + one of the three allowlisted OpenChamber JSON paths | OpenChamber root + corresponding relative filename. |
+| `themes` + `openchamber/themes/<path>` | OpenChamber `themes/<path>`. |
+| `mcp`, `providers`, `plugins`, `sessions`, or any other path/section combination | No restore destination; preview reports unsupported and a selected unsupported resource blocks apply. |
+
+Apply writes files that are present in the selected profile. It does not delete target files for resources removed from a profile. See [Multi-device guide](MULTI_DEVICE_GUIDE.md) for the resulting update/conflict behavior.

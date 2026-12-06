@@ -1,5 +1,5 @@
 import { diffResources } from "@/lib/profile";
-import { getOpenChamberPaths, collectOpenChamberResources } from "@/lib/openchamber";
+import { collectOpenChamberResourcesWithReport, getOpenChamberPaths } from "@/lib/openchamber";
 import { errorResponse, requireLocalRequest } from "@/lib/http";
 import { getProfileStore } from "@/lib/storage";
 
@@ -13,7 +13,13 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     const store = getProfileStore();
     const current = await store.get(id);
     if (!current) return Response.json({ error: "Profile not found." }, { status: 404 });
-    const resources = await collectOpenChamberResources(getOpenChamberPaths());
+    const collection = await collectOpenChamberResourcesWithReport(getOpenChamberPaths());
+    const incomplete = collection.outcomes.filter((item) => !["collected", "skipped"].includes(item.status));
+    if (collection.truncated) incomplete.push({ path: "(collection scan)", status: "failed", reason: "The 10,000-item outcome limit was reached; remaining paths were not inspected." });
+    if (incomplete.length) {
+      return Response.json({ error: "Sync was not applied because some resources could not be collected safely.", collection: incomplete }, { status: 409 });
+    }
+    const resources = collection.resources;
     const changes = diffResources(current.resources, resources);
     if (!changes.length) return Response.json({ changes: [], profile: current, unchanged: true });
     const device = await store.getDevice();

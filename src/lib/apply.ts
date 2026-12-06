@@ -1,8 +1,8 @@
-import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { collectOpenChamberResources, createProfileFromResources, defaultDevice, type OpenChamberPaths } from "@/lib/openchamber";
-import { bytesForResource, isAllowedPortableResourcePath, isSafeRelativePath, resourceIdentity, type ProfileDocument, type ProfileResource, type ProfileSection } from "@/lib/profile";
+import { bytesForResource, isAllowedPortableResourcePath, isSafeRelativePath, resourceIdentity, validateProfile, type ProfileDocument, type ProfileResource, type ProfileSection } from "@/lib/profile";
 import type { ProfileStore } from "@/lib/storage";
 
 export type ApplyDecision = "replace" | "keep";
@@ -31,7 +31,35 @@ interface PlannedFile {
   path: string;
   bytes: Uint8Array;
   previous?: Uint8Array;
+  previousMode: number;
   decision?: ApplyDecision;
+}
+
+interface DestinationSnapshot {
+  bytes: Uint8Array;
+  mode: number;
+}
+
+export interface ApplyFileOperations {
+  writeAtomically(path: string, bytes: Uint8Array, mode: number): Promise<void>;
+  remove(path: string): Promise<void>;
+}
+
+const applyLocks = new Map<string, Promise<void>>();
+
+async function withApplyLock<T>(paths: OpenChamberPaths, operation: () => Promise<T>): Promise<T> {
+  const lockKey = `${resolve(paths.openCode)}\0${resolve(paths.openChamber)}`;
+  const previous = applyLocks.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolveLock) => { release = resolveLock; });
+  applyLocks.set(lockKey, current);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (applyLocks.get(lockKey) === current) applyLocks.delete(lockKey);
+  }
 }
 
 function destinationFor(resource: ProfileResource, paths: OpenChamberPaths): string | null {
@@ -95,7 +123,7 @@ function preservePrivateConfiguration(current: unknown, imported: unknown): unkn
   return output;
 }
 
-async function inspectDestination(root: string, target: string, createDirectories: boolean): Promise<Uint8Array | undefined> {
+async function inspectDestination(root: string, target: string, createDirectories: boolean): Promise<DestinationSnapshot | undefined> {
   const absoluteRoot = resolve(root);
   let rootInfo;
   try {
@@ -124,7 +152,7 @@ async function inspectDestination(root: string, target: string, createDirectorie
   try {
     const info = await lstat(target);
     if (!info.isFile() || info.isSymbolicLink()) throw new Error("Refusing to overwrite a non-file or symlink.");
-    return await readFile(target);
+    return { bytes: await readFile(target), mode: info.mode & 0o777 };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
@@ -151,9 +179,9 @@ export async function previewProfileApply(profile: ProfileDocument, paths: OpenC
     if (!target) { items.push(item); continue; }
     const root = resource.path.startsWith("opencode/") ? paths.openCode : paths.openChamber;
     const existing = await inspectDestination(root, target, false);
-    const desired = await desiredBytes(resource, existing);
+    const desired = await desiredBytes(resource, existing?.bytes);
     if (!existing) item.status = "added";
-    else if (Buffer.compare(Buffer.from(existing), Buffer.from(desired)) === 0) item.status = "unchanged";
+    else if (Buffer.compare(Buffer.from(existing.bytes), Buffer.from(desired)) === 0) item.status = "unchanged";
     else item.status = "conflict";
     items.push(item);
   }
@@ -165,19 +193,33 @@ export async function previewProfileApply(profile: ProfileDocument, paths: OpenC
   };
 }
 
-async function writeAtomically(target: string, bytes: Uint8Array): Promise<void> {
+async function writeAtomically(target: string, bytes: Uint8Array, mode: number): Promise<void> {
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
   const temporary = `${target}.${randomUUID()}.tmp`;
-  await writeFile(temporary, bytes, { mode: 0o600, flag: "wx" });
-  await rename(temporary, target);
+  try {
+    await writeFile(temporary, bytes, { mode, flag: "wx" });
+    await chmod(temporary, mode);
+    await rename(temporary, target);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
-export async function applyProfile(
+const defaultFileOperations: ApplyFileOperations = {
+  writeAtomically,
+  remove: (path) => rm(path, { force: true }),
+};
+
+async function applyProfileLocked(
   profile: ProfileDocument,
   paths: OpenChamberPaths,
   store: ProfileStore,
   options: ApplyOptions,
-): Promise<{ applied: number; skipped: number; backupId?: string }> {
+  fileOperations: ApplyFileOperations = defaultFileOperations,
+): Promise<{ applied: number; skipped: number; backupId?: string; transactionBackupId?: string }> {
+  const validation = validateProfile(profile);
+  if (!validation.valid) throw new Error(`Profile validation failed: ${validation.issues.join(" ")}`);
   const selected = new Set(options.sections);
   const preview = await previewProfileApply(profile, paths);
   const risks = configurationRisks(profile, selected);
@@ -195,15 +237,19 @@ export async function applyProfile(
     if (!target) continue;
     const root = resource.path.startsWith("opencode/") ? paths.openCode : paths.openChamber;
     const existing = await inspectDestination(root, target, false);
-    const bytes = await desiredBytes(resource, existing);
-    if (existing && Buffer.compare(Buffer.from(existing), Buffer.from(bytes)) === 0) { skipped += 1; continue; }
+    const bytes = await desiredBytes(resource, existing?.bytes);
+    if (existing && Buffer.compare(Buffer.from(existing.bytes), Buffer.from(bytes)) === 0) { skipped += 1; continue; }
     const decision = options.decisions?.[resourceIdentity(resource)];
     if (existing && decision !== "replace" && decision !== "keep") throw new Error(`Unresolved conflict for ${resource.path}. Choose replace or keep explicitly.`);
     if (decision === "keep") { skipped += 1; continue; }
-    plan.push({ resource, path: target, bytes, previous: existing, decision });
+    plan.push({ resource, path: target, bytes, previous: existing?.bytes, previousMode: existing?.mode ?? 0o600, decision });
   }
 
   if (!plan.length) return { applied: 0, skipped };
+  const transactionBackup = await store.createApplyTransactionBackup(
+    plan.map((file) => ({ path: file.path, bytes: file.previous })),
+    "exact pre-restore file state",
+  );
   const currentResources = await collectOpenChamberResources(paths);
   const device = await store.getDevice();
   const snapshot = createProfileFromResources(currentResources, defaultDevice(device.name, device.id), { name: "Before restore", description: "Automatic local backup before profile restoration." });
@@ -213,20 +259,34 @@ export async function applyProfile(
     for (const file of plan) {
       const root = file.resource.path.startsWith("opencode/") ? paths.openCode : paths.openChamber;
       const current = await inspectDestination(root, file.path, true);
-      if (current && Buffer.compare(Buffer.from(current), Buffer.from(file.previous ?? [])) !== 0) throw new Error(`Configuration changed during restore preview: ${file.resource.path}`);
-      await writeAtomically(file.path, file.bytes);
+      if (Boolean(current) !== Boolean(file.previous) || (current && Buffer.compare(Buffer.from(current.bytes), Buffer.from(file.previous ?? [])) !== 0)) {
+        throw new Error(`Configuration changed during restore preview: ${file.resource.path}`);
+      }
+      await fileOperations.writeAtomically(file.path, file.bytes, file.previousMode);
       completed.push(file);
     }
   } catch (error) {
+    const rollbackFailures: string[] = [];
     for (const file of completed.reverse()) {
       try {
-        if (file.previous) await writeAtomically(file.path, file.previous);
-        else await rm(file.path, { force: true });
+        if (file.previous) await fileOperations.writeAtomically(file.path, file.previous, file.previousMode);
+        else await fileOperations.remove(file.path);
       } catch {
-        // Preserve the original failure; the persistent backup remains available for recovery.
+        rollbackFailures.push(file.resource.path);
       }
     }
-    throw new Error(`Profile restore failed and rollback was attempted: ${error instanceof Error ? error.message : "unknown error"}. Backup ${backup.id} is available.`);
+    const rollbackDetail = rollbackFailures.length ? ` Rollback failed for: ${rollbackFailures.join(", ")}.` : " All completed file changes were rolled back.";
+    throw new Error(`Profile restore failed: ${error instanceof Error ? error.message : "unknown error"}.${rollbackDetail} Backup ${backup.id} is available; exact transaction backup ${transactionBackup.id} was also verified.`);
   }
-  return { applied: plan.length, skipped, backupId: backup.id };
+  return { applied: plan.length, skipped, backupId: backup.id, transactionBackupId: transactionBackup.id };
+}
+
+export async function applyProfile(
+  profile: ProfileDocument,
+  paths: OpenChamberPaths,
+  store: ProfileStore,
+  options: ApplyOptions,
+  fileOperations: ApplyFileOperations = defaultFileOperations,
+): Promise<{ applied: number; skipped: number; backupId?: string; transactionBackupId?: string }> {
+  return withApplyLock(paths, () => applyProfileLocked(profile, paths, store, options, fileOperations));
 }

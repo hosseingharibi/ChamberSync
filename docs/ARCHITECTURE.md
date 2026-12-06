@@ -1,67 +1,331 @@
-# Architecture and OpenChamber investigation
+# ChamberSync architecture
 
-## Integration decision
+This document describes the code in this repository, rather than a native OpenChamber extension or a proposed future design. ChamberSync is a **single-user, loopback-only Next.js application** that snapshots a narrow allowlist of local OpenCode/OpenChamber configuration files into portable profiles. It has no remote service, database, background sync worker, or OpenChamber management SDK.
 
-ChamberSync is a **standalone local companion**, not a native OpenChamber extension. OpenChamber has a third-party extension surface for right-rail panels, but the official extension documentation describes installation, permissions, and panel capabilities; it does not expose a supported profile-management or arbitrary local configuration-file API. A standalone companion can use verified configuration formats without inventing an extension contract. File access is isolated behind the OpenChamber adapter (`src/lib/openchamber.ts`).
+## Technology and runtime
 
-Official sources checked:
+Versions pinned in `package.json`:
 
-- OpenChamber source repository (TypeScript, Electron desktop runtime, web and UI packages): <https://github.com/openchamber/openchamber>
-- Extension contract: <https://openchamber.dev/docs/extensions>
-- MCP settings: <https://openchamber.dev/docs/mcp>
-- Skills: <https://openchamber.dev/docs/skills>
-- Themes: <https://openchamber.dev/docs/themes>
-- Providers, models, and sign-in storage: <https://openchamber.dev/docs/providers>
-- Chats and storage locations: <https://openchamber.dev/docs/chats>
-- OpenChamber custom-theme file format and local theme directory: <https://github.com/openchamber/openchamber/blob/main/docs/CUSTOM_THEMES.md>
+| Part | Technology |
+| --- | --- |
+| Web framework / server routes | Next.js 16.5.0 App Router, Node.js route runtime |
+| UI | React 19.3.1, TypeScript 6.0.3, Tailwind CSS 4.3.5 |
+| Archive | `fflate` 0.8.3 (in-memory ZIP encoding/decoding) |
+| Icons | `lucide-react` 1.88.0 |
+| Tests | Vitest 5.1.2 |
+| Package manager | pnpm 10.15.0 (`packageManager` field) |
 
-The runtime environment contained OpenChamber 2.9.0 on Linux and a portable configuration export. The export corroborated `~/.config/opencode/{opencode.json,config.json,agents/,commands/}` and `~/.config/openchamber/{settings.json,preferences.json,routing.json}`. The running installation also had the Electron user-data directory `~/.config/OpenChamber`; it contains Chromium/Electron runtime data and is intentionally not copied. A capitalized Electron user-data directory is not treated as a configuration source.
+The `dev` and `start` package scripts pass `--hostname 127.0.0.1`. Next.js uses port 3000 unless `PORT` is supplied. The app is not an authenticated multi-user service; do not expose it on a LAN, public reverse proxy, or shared host.
 
-The local portable export's README explicitly excluded credentials, session/database state, caches, machine-specific paths and stale skill symlinks. ChamberSync follows the same local-first boundary, but does not ingest that export as sample data.
+## Repository map
 
-## Verified data boundaries
+| Path | Responsibility |
+| --- | --- |
+| `app/page.tsx` | Renders `ChamberSyncDashboard`. |
+| `app/layout.tsx`, `app/globals.css` | Root HTML metadata, favicon, and UI styles. |
+| `src/components/chamber-sync-dashboard.tsx` | Client-side dashboard, profile forms, archive upload/download, preview, conflict choices, and API calls. |
+| `app/api/**/route.ts` | Node.js route handlers for overview, profile CRUD/capture/preview/apply/archive, backups, device label, and activity. |
+| `src/lib/profile.ts` | Schema types/version, safe paths, resource validation, credential/machine-value filtering, SHA-256, and resource diffs. |
+| `src/lib/openchamber.ts` | Explicit path discovery and allowlisted filesystem collection. |
+| `src/lib/storage.ts` | Local JSON profile store, version snapshots, backups, device record, and bounded activity log. |
+| `src/lib/archive.ts` | `.csync` ZIP encoding, preflight, bounded decode, manifest/payload checks, and import/export sanitization. |
+| `src/lib/apply.ts` | Restore path mapping, target-file preview, conflict decisions, executable-configuration warnings, verified pre-images, atomic writes, and rollback reporting. |
+| `src/lib/pending-changes.ts` | Counts live diffs for profiles whose `sourceDevice.id` matches this local device. |
+| `src/lib/http.ts` | Loopback/Origin/Fetch-Site checks, bounded JSON-body reading, and HTTP helpers. |
+| `src/lib/*.test.ts` | Vitest tests for profile rules, discovery, archives, storage, apply, HTTP boundaries, and pending changes. |
+| `docs/` | User, installation, mapping, multi-device, support, and architecture documentation. |
 
-| OpenChamber capability | Verified storage/format | ChamberSync treatment |
+```text
+.
+├── app/
+│   ├── api/
+│   │   ├── backups/[id]/restore/route.ts
+│   │   ├── backups/route.ts
+│   │   ├── device/route.ts
+│   │   ├── history/route.ts
+│   │   ├── overview/route.ts
+│   │   └── profiles/
+│   │       ├── [id]/route.ts
+│   │       ├── [id]/apply/route.ts
+│   │       ├── [id]/export/route.ts
+│   │       ├── [id]/preview/route.ts
+│   │       ├── [id]/sync/route.ts
+│   │       └── import/route.ts
+│   ├── globals.css
+│   ├── layout.tsx
+│   └── page.tsx
+├── docs/
+├── public/favicon.svg
+├── src/components/chamber-sync-dashboard.tsx
+├── src/lib/{apply,archive,http,openchamber,pending-changes,profile,storage}.ts
+├── package.json / pnpm-lock.yaml
+├── next.config.ts / postcss.config.mjs / eslint.config.mjs
+└── tsconfig.json / vitest.config.ts
+```
+
+## Startup and request flow
+
+There is no application bootstrap that eagerly scans OpenChamber or creates storage. The Next.js server starts; `app/page.tsx` renders the client dashboard. On mount, the dashboard requests `GET /api/overview`. The overview handler:
+
+1. checks the request host/origin/fetch-site through `requireLocalRequest`;
+2. resolves the two integration roots through `getOpenChamberPaths()`;
+3. obtains the lazily-created process singleton `ProfileStore` through `getProfileStore()`;
+4. gathers profile summaries, device record, activity, backups, directory-presence flags, a display-only OpenChamber version, and the current allowlisted resources;
+5. calculates pending changes and returns the overview JSON.
+
+The first store operation creates the local data root, `profiles/`, and `backups/` directories (mode `0700` on POSIX). `getDevice()` reads `device.json`; if absent/invalid, it creates a random `device-<UUID>` ID, a default name, OS, architecture, and timestamp. The device ID is generated by ChamberSync, not from hardware. The dashboard then fetches profile, backup, activity, or device details as the user opens those views. The Overview does not run a filesystem watcher or poll continuously.
+
+An integration is shown as detected when either configured integration root is a non-symlink directory; this is a directory-presence check, not proof that the desktop application is installed or currently running. On Linux, the displayed OpenChamber version is read from the Debian package database; `OPENCHAMBER_VERSION` can override the display. Other platforms display `Not detected` unless that variable is set.
+
+## Main data flow
+
+The browser talks to same-origin Next.js route handlers. Routes invoke the domain modules and filesystem adapters; no API sends data to a remote ChamberSync service. Files in the configured OpenCode/OpenChamber roots are read only during profile creation, manual capture, pending-change calculation, or pre-restore snapshot creation. Writing those roots happens only in the explicitly confirmed apply path.
+
+```mermaid
+flowchart LR
+  U[User in browser] --> UI[React dashboard\napp/page.tsx + component]
+  UI -->|same-origin HTTP| API[Next.js route handlers\napp/api/**]
+  API --> HTTP[Security boundary\nloopback + Origin + request-size checks]
+  HTTP --> PROFILE[Profile engine\nvalidate + sanitize + hash]
+  HTTP --> DIFF[Change detection\nresource diff + pending count]
+  DIFF --> PROFILE
+  PROFILE --> ADAPTER[OpenChamber filesystem adapter\nallowlisted collection + paths]
+  ADAPTER --> OC[OpenCode config roots]
+  ADAPTER --> OCH[OpenChamber config roots]
+  API --> STORE[ProfileStore\nlocal JSON files]
+  STORE --> DATA[(CHAMBERSYNC_DATA_DIR\nor XDG/home data directory)]
+  API --> ZIP[Archive codec\nimport/export + manifest + ZIP payload]
+  ZIP --> DL[Browser download / upload]
+  API --> APPLY[Preview and apply service]
+  APPLY --> BACKUP[Backup operations\nProfile snapshot + exact transaction pre-image]
+  API --> BACKUP
+  BACKUP --> STORE
+  APPLY -->|atomic selected writes| OC
+  APPLY -->|atomic selected writes| OCH
+  APPLY -->|rollback completed files; report failures| OC
+  APPLY -->|rollback completed files; report failures| OCH
+```
+
+### Route surface
+
+| Route | Methods | Purpose |
 | --- | --- | --- |
-| OpenCode providers, models, and MCP | OpenCode JSON configuration; MCP supports local and remote connection types | Preserve the supported JSON config file as a unit under `configuration`; sanitize credential-like keys, environment maps, and headers. No server is started by import. |
-| Agents and commands | User config directories with Markdown definitions | Copy personal directories and file hierarchy as data. |
-| Skills | User skill directories; `SKILL.md` plus supporting files | Copy complete personal skill trees, skip symlinks/dotfiles/credential-looking names, and support the limited file types documented in compatibility notes. |
-| OpenChamber preferences | `settings.json`, `preferences.json`, `routing.json` in observed data/config location | Store as portable settings after removing machine/session/credential fields. |
-| Custom themes | JSON theme files under the documented `~/.config/openchamber/themes` directory; theme assets are data | Copy JSON plus selected local image/font assets; never copy CSS or executable theme logic. |
-| Chats and sessions | Official docs describe dated chat folders under `~/.config/openchamber/chats` (or `OPENCHAMBER_DATA_DIR`), but not a stable, versioned full message/attachment migration contract | Not migrated. No database or chat folder copy is attempted. |
-| Extensions/plugins | Extensions have explicit permissions and can run local services; OpenCode plugins are a separate mechanism | Not synchronized or installed. Executable extension/plugin source is not treated as inert portable configuration. |
-| Credentials | Provider documentation says provider sign-ins are stored by OpenCode and shared with its CLI; some provider configuration may use `{env:VAR}` references | Credential/auth files are excluded; sensitive JSON keys, MCP `env`, and headers are excluded. OS-keychain credential entry is not implemented. |
+| `/api/overview` | `GET` | Dashboard summaries and locally calculated pending diff count. |
+| `/api/profiles` | `GET`, `POST` | List profiles; create a profile from current discovered resources. |
+| `/api/profiles/[id]` | `GET`, `PATCH`, `DELETE` | Read, edit metadata, or delete a profile (deletion first makes a backup). |
+| `/api/profiles/[id]/sync` | `POST` | Manually capture the full current allowlisted resource set into that profile. This is not cross-device synchronization. |
+| `/api/profiles/[id]/export` | `GET` | Return a validated `.csync` ZIP as a browser download. |
+| `/api/profiles/import` | `POST` | Read a bounded archive upload, validate/sanitize it, and create a new local profile. It does not write OpenChamber files. |
+| `/api/profiles/[id]/preview` | `GET` | Compare supported profile resources with target files. |
+| `/api/profiles/[id]/apply` | `POST` | Apply selected sections after confirmation, decisions, and any executable-config consent. |
+| `/api/backups` | `GET`, `POST` | List or create a profile backup. |
+| `/api/backups/[id]/restore` | `POST` | Load a verified backup into the profile library; not a direct OpenChamber file restore. |
+| `/api/device` | `GET`, `PATCH` | Read or rename this local device label. |
+| `/api/history` | `GET` | Read the local activity log. |
 
-Config path discovery is environment-driven: `XDG_CONFIG_HOME`, `CHAMBERSYNC_OPENCODE_DIR`, and `CHAMBERSYNC_OPENCHAMBER_DIR` are supported. OpenChamber's `OPENCHAMBER_DATA_DIR` is used as a fallback for its data directory. Project-local OpenCode config is intentionally not scanned: its scope is repository-specific and it can include executable or project-trust-sensitive content.
+All route handlers call `requireLocalRequest`. JSON endpoints use `readJsonBody` with a 1 MiB cap; archive upload has its own 64 MiB streamed cap. These checks are not a login system.
 
-## Modules
+## Profile model and storage
 
-- `src/lib/profile.ts`: typed profile format, schema validation, resource checksums, path checks, secret and machine-state filtering, resource diffs.
-- `src/lib/archive.ts`: bounded `.csync` ZIP encoding/decoding, central-directory preflight, manifest validation, integrity verification, import-time sanitization.
-- `src/lib/openchamber.ts`: allowlisted filesystem discovery and adapter paths.
-- `src/lib/storage.ts`: local profiles, immutable per-profile snapshots, activity log, device metadata, and integrity-checked backups.
-- `src/lib/apply.ts`: resource-to-destination allowlist, restore preview, explicit conflict choices, preserving local credential/machine keys, atomic writes, and in-process rollback.
-- `app/api/**`: loopback-only Next.js route handlers connecting UI to services.
-- `app/page.tsx` and `src/components/**`: local dashboard and profile workflows.
+A profile is a versioned manifest plus a list of path-addressed resources. Each resource has a logical section, a portable relative path, encoding (`utf8` or `base64`), content, byte size, and SHA-256 hash. The only accepted profile schema is `schemaVersion: 1`.
 
-## Profile schema and evolution
+Representative valid ChamberSync shape using a syntactically valid empty JSON resource. The example documents the ChamberSync container/path rules, not a complete OpenChamber settings schema:
 
-The current document schema is `schemaVersion: 1`. A profile includes unique ID, title/description, timestamps, profile version, source-device metadata, compatibility range, and a set of path-addressed resources with encoding, size, and SHA-256. Binary payloads are represented as base64 in the local profile JSON and decoded into ZIP file entries on export. Resource paths are relative and slash-normalized; absolute paths are only derived by the adapter during apply.
+```json
+{
+  "schemaVersion": 1,
+  "metadata": {
+    "id": "4c81e59c-2be0-4d37-9208-3c74f2b6e731",
+    "name": "Work setup",
+    "description": "Portable personal configuration",
+    "createdAt": "2026-01-01T00:00:00.000Z",
+    "updatedAt": "2026-01-01T00:00:00.000Z",
+    "profileVersion": 1,
+    "sourceDevice": {
+      "id": "device-example",
+      "name": "Example device",
+      "os": "linux",
+      "arch": "x64"
+    },
+    "compatibleOpenChamber": ">=2.0.0"
+  },
+  "resources": [
+    {
+      "section": "settings",
+      "path": "openchamber/settings.json",
+      "encoding": "utf8",
+      "content": "{}\n",
+      "size": 3,
+      "sha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356"
+    }
+  ]
+}
+```
 
-Profile snapshots are kept locally in `profiles/<id>/versions/NNNNNN.json`. Restoring a snapshot creates a new monotonically increasing profile version; it does not move the version counter backward. Schema migrations are not yet needed because only version 1 is accepted; unsupported versions fail closed rather than being silently reinterpreted.
+Profile IDs are random UUIDs when created. Import assigns a new ID and resets the imported profile version to 1 while preserving its source-device metadata. `profileVersion` increases for updates and restores; each create/update writes `profile.json` and a `versions/NNNNNN.json` snapshot. A snapshot restore in `ProfileStore.restoreVersion()` advances the current version instead of moving the counter backward, but there is no UI/API route for browsing or selecting these version files. Metadata-only edits also increment profile version and cause a pre-update backup.
 
-## Synchronization model
+The package version is `0.1.0`. `/api/overview` currently returns that same version as a literal rather than reading it from `package.json`, so the two values require manual coordination when the app version changes. Profile schema/archive versions are separately fixed at 1; there is no migration framework yet.
 
-Initial synchronization is manual and local-first:
+Default data layout:
 
-1. A user explicitly creates a profile from the current local config or imports an archive.
-2. **Capture changes** compares the live allowlisted resources with the current profile, records added/modified/deleted resources, and stores a new profile snapshot.
-3. The user exports an archive and moves it using a device or storage provider they choose.
-4. The receiving device imports the archive as a separate profile, previews it, selects resource sections, and resolves each current-file conflict with **Keep** or **Replace**.
-5. ChamberSync makes a local backup before writes and verifies the restore results by re-scanning after a subsequent capture.
+```text
+${XDG_DATA_HOME:-~/.local/share}/chambersync/
+  device.json
+  history.json
+  profiles/<profile-id>/
+    profile.json
+    versions/000001.json
+    versions/000002.json
+  backups/<backup-id>.json
+```
 
-There is no remote/cloud backend and no autonomous sync result. A user moves archives between devices. There is not yet a three-way shared store/base snapshot or conflict merge across two simultaneously edited profile copies. Apply conflicts are detected against the current device's target files, not a hidden cloud replica.
+When `CHAMBERSYNC_DATA_DIR` is set, its value is the data root itself (ChamberSync does not append `chambersync`). JSON writes use a temporary file and rename; POSIX file/directory modes are restricted where created. `ProfileStore` serializes selected mutations through an in-process promise queue; this is not a multi-process database/locking protocol.
 
-## Threat boundaries
+The activity log is newest-first and capped at 500 records. Backups have no automatic retention cap or pruning. Profile version files are removed with their profile; separate backup JSON records remain. A backup record contains a full profile plus a SHA-256 integrity value. Backups are integrity-checked, not encrypted or signed.
 
-Untrusted inputs are archive bytes, profile metadata, resource names/content, route bodies, and files on the configured OpenCode/OpenChamber paths. The importer never shells out, evaluates code, or extracts directly to filesystem paths. API write operations require same-origin loopback requests. Archive paths cannot be absolute, contain traversal, backslashes, cross-platform case/Unicode collisions, duplicate names, or exceed configured file/archive limits. Configuration containing local command-backed MCP servers or plugin references is flagged in preview and requires a separate explicit consent before apply, because the target application may start those integrations later. ChamberSync itself never launches them. The application is local single-user software and does not provide authentication or a cloud trust boundary.
+## Resource collection and change detection
+
+`collectOpenChamberResources()` walks only configured, known paths. It does not scan arbitrary home directories, the Electron data directory, project-local config, auth databases, or chat folders. See [Data mapping](DATA_MAPPING.md) for every path, type, and limitation.
+
+JSON is parsed, recursively filtered, and serialized with two-space indentation and a trailing newline. Other text is decoded as strict UTF-8 and passed through common credential-pattern redaction. Supported image/font files are stored as base64 in local profiles. `collectOpenChamberResourcesWithReport()` returns one explicit outcome per encountered resource: collected, intentionally skipped, unsupported, unreadable, excluded, or failed. Create displays a per-resource review before it permits a partial profile; Sync aborts when collection has incomplete results. A file read/parse/limit error is not silently presented as a complete capture.
+
+Collection enforces 10,000 resources, 32 MiB per raw/transformed resource, and 48 MiB aggregate transformed bytes. It checks both source and transformed sizes. The archive upload and expansion limits are separate and documented below.
+
+`diffResources(previous, current)` keys resources by `section` plus NFC-normalized, case-insensitive path. Matching keys with different SHA-256 hashes are `modified`; keys present only in current are `added`; keys present only in previous are `deleted`. Unchanged resources are omitted from a diff. The Overview's `pendingChanges` is computed on request by comparing the current live allowlist with every stored profile whose `sourceDevice.id` equals this device ID; profiles from another source device are excluded. If several local profiles differ, changes are summed across them. This is a count, not an item-by-item diff screen.
+
+Nothing runs automatically when OpenChamber changes files. Opening/reloading Overview requests a fresh count; the Profiles view's `Refresh` also refreshes overview data. `Sync now` on a profile card or `Sync` in profile details is the explicit capture action: it replaces that profile's resource set with the current allowlisted set, increments its profile version, writes a snapshot, and creates a pre-update backup if there were changes. It returns add/modify/delete changes, while the UI reports the count and the updated resource list rather than a detailed diff. A deleted source resource is removed from the profile after capture; apply does not delete a corresponding file on the target device.
+
+## Archive format and import/export
+
+`.csync` is a ZIP archive created in memory with `fflate` compression level 6. It contains `manifest.json` and one binary payload entry per resource. The actual payload path is `payload/<section>/<resource.path>` (the resource path itself starts with `opencode/` or `openchamber/`), e.g. `payload/skills/opencode/skills/review/SKILL.md`. The manifest stores archive/schema versions, profile metadata, and each resource descriptor (path, section, encoding, size, hash, archive path); content is in the payload entries.
+
+Export re-sanitizes the **resource contents** in a copy of the profile, validates schema/path/size/hash rules, then creates the archive. Profile metadata is copied as entered and is not credential-scrubbed. The API serves it as `application/zip`; the client anchor sets a filename based on the profile name and `.csync`, and the browser chooses the download location. ChamberSync does not save a second archive under its data root.
+
+Import streams at most 64 MiB, preflights the ZIP central directory, rejects ZIP64/encrypted/unsupported-compression archives, unsafe or duplicate names, and bounds both declared and actual expanded data (128 MiB total, 32 MiB per file, 10,000 entries, 4 MiB manifest). It decodes in memory; it does **not** extract ZIP entries to arbitrary filesystem paths. It validates archive format/version, exact manifest-entry correspondence, payload sizes and raw SHA-256 digests, schema, paths, encoding, then re-sanitizes JSON/text and validates the resulting profile. Sanitized-resource hashes are recalculated separately from the verified archive hash. Import assigns a new local profile ID/version, writes a profile plus initial version snapshot, and records activity. Import success means the profile is stored—not that OpenChamber was changed. SHA-256 detects payload/manifest inconsistency; since archives are unsigned, it does not authenticate the archive author.
+
+The decoder hashes the exact payload bytes against the manifest before any decoding or sanitization. Regression tests cover same-length UTF-8 tampering, same-size binary tampering, manifest hash changes, missing/extra entries, duplicate paths, malformed archives, and invalid UTF-8. This is integrity consistency, not source authentication: an attacker who can replace both manifest and payload can compute a matching digest because archives are not signed.
+
+`compatibleOpenChamber` is currently populated as `>=2.0.0` by profile creation, but the import/restore code does not compare that string with the installed target version. The version displayed in Overview is informational. JSONC and `.octheme` bundle formats are not handled.
+
+## Preview, apply, backup, and rollback
+
+`previewProfileApply()` maps only configuration, settings, agents, skills, commands, and themes to approved destinations. Missing roots/directories are treated as missing target files in preview. For each supported resource it reports `added`, `unchanged`, or `conflict`; unmapped resources are `unsupported`. It does not plan file deletions. The UI selects the supported sections by default and lets the user deselect sections. Each selected conflict requires an explicit `Replace existing` or `Keep on device` decision.
+
+The apply POST requires `{ confirm: true, sections, decisions }`. For selected configuration with detected local command-backed entries or plugin references, a second explicit `allowExecutableConfiguration: true` is required. The server rechecks risk and destination policy. JSON config updates merge existing private/machine-only fields back when the imported/sanitized document does not contain them; provider credentials remain a separate OpenChamber/OpenCode sign-in action.
+
+Before any planned write, the service stores an exact local transaction pre-image for every target (including whether it existed), verifies the record and each file hash after writing the backup, and also creates the existing portable `Before restore` profile snapshot. If either backup cannot be created/verified, apply aborts before writing. Apply operations for the same configured root pair are serialized within the running ChamberSync process. Existing target permissions are preserved on replacement; new files use mode `0600`, and created directories use `0700` where supported. Apply checks both target presence and bytes before each replacement, writes through a temporary file and rename, and refuses symlinks/non-files. On failure it rolls back already-completed writes and removes newly-created files; rollback failures and affected resource paths are reported, and the exact transaction backup remains available under `backups/transactions/`. This is not a filesystem-wide atomic transaction: directory creation may remain, another local process can race path checks, and a process crash can interrupt the sequence. ChamberSync does not automatically verify application runtime adoption.
+
+Restoring a profile backup through the Backups view restores the backup into the ChamberSync profile library (creating a new profile record if that profile no longer exists) and opens the ordinary apply preview. It does not immediately overwrite OpenChamber files. The exact transaction pre-image is stored separately and is not currently listed as a restorable item in the Backups UI; automatic in-process rollback uses the pre-image, while post-crash recovery requires operator access to that local transaction record.
+
+## Security boundaries and known caveats
+
+- All API routes check loopback host and same-origin/fetch-site metadata. UI bind scripts use `127.0.0.1`; there is no login or multi-user isolation.
+- CSP/security headers are configured in `next.config.ts`. The policy permits inline scripts for Next.js hydration; production does not add `unsafe-eval`. The policy is not a substitute for the loopback-only deployment constraint.
+- Config roots and child path components are checked with `lstat`; symlinks and paths outside the roots are refused. These path checks are not race-free against another local process changing directory entries concurrently. Writes are limited to mapped personal configuration locations; no system ZIP extraction or shell execution is used.
+- Credential filtering is heuristic, based on JSON property names, paths, and common textual token/private-key patterns. It is not a guarantee that every possible secret is detected. Review a profile before transfer. Credentials are not entered, synchronized, or restored.
+- `.csync` is not signed. Import now compares every raw payload SHA-256 against its manifest before sanitization; this detects tampering relative to that manifest but does not authenticate the source.
+- Resource filters do not scrub profile metadata: user-entered profile name/description and the source-device display name are copied into local profiles and archive manifests as entered. Do not put secrets or private notes in those fields.
+- Imported command-backed MCP definitions/plugin references are configuration and may run later when OpenCode/OpenChamber loads them. ChamberSync does not launch them. Applying such config requires the extra consent.
+- The server-side command-risk scan searches recursively for command-bearing configuration objects; an unusual non-MCP object with a `command` field may be flagged as well. Conversely, preview/UI wording is tailored to MCP/plugin configuration. A server rejection is authoritative.
+- Route handlers use explicit 404/422 responses for common cases and `HttpError` status codes for request boundaries. `errorResponse()` currently returns other thrown `Error.message` values to the caller with status 400; there is no centralized server-only error logger/classifier. UI API helpers display returned messages inline.
+- Error responses may include validation or filesystem-operation messages. The service is designed for a local single user and must not be made remotely reachable.
+- Resource content can include arbitrary Markdown/text/JSON and SVG assets. ChamberSync stores/applies these as files; it does not execute them itself. Treat imported profiles as untrusted, especially if OpenChamber will load associated configuration/assets.
+
+## Sequence diagrams
+
+### Profile export
+
+```mermaid
+sequenceDiagram
+  actor User
+  participant UI as Dashboard
+  participant API as GET /api/profiles/[id]/export
+  participant Store as ProfileStore
+  participant Codec as Archive codec
+  participant Browser as Browser download
+  User->>UI: Open profile details; click Export
+  UI->>API: GET export request
+  API->>API: Check loopback/origin
+  API->>Store: Read and validate stored profile
+  Store-->>API: Profile document
+  API->>Codec: Sanitize, validate, build manifest + payload
+  Codec-->>API: ZIP bytes (.csync)
+  API-->>UI: application/zip attachment, no-store
+  UI->>Browser: Create Blob URL and click download link
+  Browser-->>User: Save at browser-selected location
+```
+
+### Profile import and optional apply
+
+```mermaid
+sequenceDiagram
+  actor User
+  participant UI as Dashboard
+  participant API as Import / preview / apply routes
+  participant Codec as Bounded archive codec
+  participant Store as ProfileStore
+  participant Apply as Restore service
+  participant Target as OpenCode/OpenChamber files
+  User->>UI: Profiles → Import .csync → choose file
+  UI->>API: POST archive bytes
+  API->>Codec: Stream cap, ZIP preflight, bounded decode, sanitize and validate
+  Codec-->>API: Valid profile document
+  API->>Store: Assign new ID/version; write profile + version 1 + activity
+  API-->>UI: Imported profile (configuration unchanged)
+  UI-->>User: Show profile details
+  User->>UI: Click Restore to device
+  UI->>API: GET preview
+  API->>Apply: Compare mapped resources with target
+  Apply->>Target: Read allowlisted files only
+  Apply-->>UI: New/conflict/unchanged/unsupported + risks
+  User->>UI: Choose sections/conflicts; check confirmation and extra consent if needed
+  UI->>API: POST apply confirmation and decisions
+  API->>Apply: Revalidate selected plan and risk consent
+  opt At least one file write is planned
+    Apply->>Store: Save pre-restore snapshot
+  end
+  Apply->>Target: Atomic writes; no deletes
+  alt Write failure
+    Apply->>Target: Best-effort rollback of completed writes
+  end
+  Apply-->>UI: Applied/skipped counts and optional backup ID
+```
+
+### Update and transfer between two devices
+
+```mermaid
+sequenceDiagram
+  actor User
+  participant A as ChamberSync on Device A
+  participant FilesA as Device A config files
+  participant Medium as User-managed file transfer
+  participant B as ChamberSync on Device B
+  participant FilesB as Device B config files
+  User->>FilesA: Add skill / edit MCP or settings externally
+  User->>A: Profiles → Sync now
+  A->>FilesA: Re-collect allowlisted resources
+  A->>A: Diff, backup, version + snapshot update
+  User->>A: Open profile → Export
+  A-->>User: Download complete .csync archive
+  User->>Medium: Copy archive out of band
+  User->>Medium: Make archive available to Device B
+  User->>B: Profiles → Import .csync
+  B->>B: Validate and store as a separate profile/new ID
+  User->>B: Restore to device → review decisions → confirm
+  B->>FilesB: Back up current state; apply selected files atomically
+  B-->>User: Applied/skipped result; no cloud sync or source notification
+```
+
+## OpenChamber integration evidence
+
+The adapter is deliberately file-based because the official extension documentation describes extension installation/permissions/panels, not a supported profile-management API. The repository's compatibility notes are based on the local OpenChamber 2.9.0 installation and the official docs linked below; formats can change, so inspect the actual target files before applying.
+
+- [OpenChamber source repository](https://github.com/openchamber/openchamber)
+- [Extension contract](https://openchamber.dev/docs/extensions)
+- [MCP](https://openchamber.dev/docs/mcp)
+- [Skills](https://openchamber.dev/docs/skills)
+- [Themes](https://openchamber.dev/docs/themes)
+- [Providers](https://openchamber.dev/docs/providers)
+- [Chats](https://openchamber.dev/docs/chats)
+- [Custom theme format](https://github.com/openchamber/openchamber/blob/main/docs/CUSTOM_THEMES.md)
+- [OpenChamber release notes](https://openchamber.dev/changelog/) (release notes document external settings-file changes applying without restarting; ChamberSync does not itself trigger or verify reload behavior)

@@ -77,7 +77,7 @@ function isSectionPathAllowed(section: ProfileSection, path: string): boolean {
 }
 
 const forbiddenKeys = /(?:api[_-]?key|\bkey\b|token|auth(?:entication|orization)?|credential|password|secret|private[_-]?key|cookie|header|^env$|lastdirectory|homedirectory|securityscopedbookmarks|desktopwindowstate|activeprojectid|permissionautoaccept|sessionid)/i;
-const excludedPathPart = /(?:^\.env|auth|credential|secret|identity|token|password|private.?key|history|cache|session|database|sqlite|backup|log)/i;
+const excludedPathPart = /(?:^\.env(?:\.|$)|(?:^|[._-])(?:api[_-]?key|auth(?:entication|orization)?|oauth|credentials?|secrets?|identity|access[_-]?token|refresh[_-]?token|password|private.?key|history|cache|sessions?|database|sqlite|backups?|logs?)(?:$|[._-]))/i;
 const textCredentialPatterns = [
   /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/g,
   /\b(sk-[A-Za-z0-9_-]{20,})\b/g,

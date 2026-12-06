@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { arch, homedir, platform } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { hashContent, validateProfile, type ProfileDocument } from "@/lib/profile";
 
 interface BackupRecord {
@@ -10,6 +10,24 @@ interface BackupRecord {
   reason: string;
   profile: ProfileDocument;
   sha256: string;
+}
+
+interface ApplyTransactionBackupRecord {
+  id: string;
+  createdAt: string;
+  reason: string;
+  files: Array<{ path: string; existed: boolean; content?: string; sha256: string }>;
+  sha256: string;
+}
+
+export interface ApplyTransactionBackupInput {
+  path: string;
+  bytes?: Uint8Array;
+}
+
+export interface ApplyTransactionBackupSummary {
+  id: string;
+  createdAt: string;
 }
 
 export interface BackupSummary {
@@ -117,8 +135,65 @@ export class ProfileStore {
       profile,
       sha256: hashContent(JSON.stringify(profile)),
     };
-    await this.writeJsonAtomic(join(this.root, "backups", `${id}.json`), record);
+    const path = join(this.root, "backups", `${id}.json`);
+    await this.writeJsonAtomic(path, record);
+    const persisted = await this.readJson(path) as BackupRecord;
+    if (
+      persisted.sha256 !== hashContent(JSON.stringify(persisted.profile)) ||
+      !validateProfile(persisted.profile).valid
+    ) throw new Error("Backup integrity verification failed; the requested operation was not started.");
     return { id, createdAt, reason, profileId: profile.metadata.id, profileName: profile.metadata.name, valid: true };
+  }
+
+  async createApplyTransactionBackup(files: ApplyTransactionBackupInput[], reason = "before profile restoration"): Promise<ApplyTransactionBackupSummary> {
+    if (files.length === 0 || files.length > 10_000) throw new Error("Apply backup file count is outside the supported limit.");
+    const seen = new Set<string>();
+    let totalBytes = 0;
+    const entries = files.map(({ path, bytes }) => {
+      const target = resolve(path);
+      if (!isAbsolute(path) || target !== path || seen.has(target)) throw new Error("Apply backup contains an invalid or duplicate target path.");
+      seen.add(target);
+      const content = bytes ? Buffer.from(bytes).toString("base64") : undefined;
+      const size = bytes?.byteLength ?? 0;
+      totalBytes += size;
+      if (totalBytes > 128 * 1024 * 1024) throw new Error("Apply backup exceeds the 128 MiB limit.");
+      return { path: target, existed: bytes !== undefined, ...(content !== undefined ? { content } : {}), sha256: hashContent(bytes ?? new Uint8Array()) };
+    });
+    return this.exclusive(async () => {
+      await this.ensureRoot();
+      const id = `apply-${Date.now()}-${randomUUID()}`;
+      const createdAt = new Date().toISOString();
+      const body = { id, createdAt, reason, files: entries };
+      const record: ApplyTransactionBackupRecord = { ...body, sha256: hashContent(JSON.stringify(body)) };
+      const directory = join(this.root, "backups", "transactions");
+      await this.ensureRealDirectory(directory);
+      const path = join(directory, `${id}.json`);
+      await this.writeJsonAtomic(path, record);
+      const persisted = await this.readJson(path) as ApplyTransactionBackupRecord;
+      this.validateApplyTransactionBackup(persisted);
+      return { id, createdAt };
+    });
+  }
+
+  async readApplyTransactionBackup(id: string): Promise<ApplyTransactionBackupRecord> {
+    if (!/^apply-[a-zA-Z0-9_-]{1,200}$/.test(id)) throw new Error("Invalid apply backup ID.");
+    const record = await this.readJson(join(this.root, "backups", "transactions", `${id}.json`)) as ApplyTransactionBackupRecord;
+    this.validateApplyTransactionBackup(record);
+    return record;
+  }
+
+  private validateApplyTransactionBackup(record: ApplyTransactionBackupRecord): void {
+    if (!record || typeof record !== "object" || !Array.isArray(record.files)) throw new Error("Apply backup is malformed.");
+    const { sha256, ...body } = record;
+    if (typeof sha256 !== "string" || sha256 !== hashContent(JSON.stringify(body))) throw new Error("Apply backup integrity verification failed.");
+    const seen = new Set<string>();
+    for (const file of record.files) {
+      if (!file || typeof file.path !== "string" || !isAbsolute(file.path) || resolve(file.path) !== file.path || seen.has(file.path)) throw new Error("Apply backup contains an invalid target.");
+      seen.add(file.path);
+      if (typeof file.existed !== "boolean" || typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(file.sha256)) throw new Error("Apply backup file metadata is invalid.");
+      const bytes = file.existed && typeof file.content === "string" ? Buffer.from(file.content, "base64") : new Uint8Array();
+      if ((file.existed && (typeof file.content !== "string" || bytes.toString("base64") !== file.content)) || (!file.existed && file.content !== undefined) || hashContent(bytes) !== file.sha256) throw new Error("Apply backup file integrity verification failed.");
+    }
   }
 
   async listProfiles(): Promise<ProfileDocument[]> {
